@@ -5,23 +5,65 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net"
 	s "strings"
 	"sync"
 	"time"
 
-	"webagent/src/config"
 	"webagent/src/baseprice"
+	"webagent/src/config"
 	"webagent/src/databasepool"
 )
 
+var mzReportSession = &RmgpSession{line: "REPORT"}
+
+type mzReportJob struct {
+	rcsKey  string
+	resCode string
+	resData string
+}
+
+var mzReportCh = make(chan mzReportJob, 5000)
 
 func ResultProcessMZ(ctx context.Context) {
-	config.Stdlog.Println("Rcs MZ - 결과 처리 프로세스 시작")
+	config.Stdlog.Println("Rcs MZ(RMGP) - 결과 처리 프로세스 시작")
+
+	// 💡 [트랙 1-1] REPORT DB 업데이트 전용 워커 풀 (소켓 수신 블로킹 방지)
+	for i := 0; i < 5; i++ {
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case job := <-mzReportCh:
+					updateMzReportDB(job)
+				}
+			}
+		}()
+	}
+
+	// 💡 [트랙 1-2] 백그라운드에서 RMGP REPORT 소켓 세션 유지
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				mzReportSession.mu.Lock()
+				mzReportSession.closeConn()
+				mzReportSession.mu.Unlock()
+				return
+			default:
+				listenReportMZ(ctx)
+				time.Sleep(3 * time.Second) // 연결 끊김 시 3초 후 재접속
+			}
+		}
+	}()
+
+	// 💡 [트랙 2] proc = 'P' 로 업데이트된 건들을 모아 정산(환불) 및 대체발송 처리
 	var wg sync.WaitGroup
 	for {
 		select {
 		case <-ctx.Done():
-			config.Stdlog.Println("Rcs MZ - Result Process 종료")
+			config.Stdlog.Println("Rcs MZ(RMGP) - Result Process 종료")
 			return
 		default:
 			wg.Add(1)
@@ -31,84 +73,187 @@ func ResultProcessMZ(ctx context.Context) {
 	}
 }
 
+// 수신한 BEGIN REPORT 프레임: 즉시 ACK 응답 후 DB 업데이트는 워커 큐로 전달
+func handleMzReportFrame(frame *RmgpFrame) {
+	config.Stdlog.Printf("Rcs MZ(RMGP) - REPORT 원문 수신: %+v", frame.Data)
+	stdlog := config.Stdlog
+
+	rcsKey := frame.Data["KEY"]
+	resCode := frame.Data["CODE"]
+	resData := frame.Data["DATA"]
+
+	if rcsKey == "" {
+		return
+	}
+
+	// 1. RMGP 서버 타임아웃 방지를 위해 DB 작업보다 먼저 즉시 ACK 전송
+	ackPkt := fmt.Sprintf("BEGIN ACK\r\nKEY:%s\r\nCODE:100\r\nDATA:Success\r\nEND\r\n", rcsKey)
+	_ = mzReportSession.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if _, err := mzReportSession.conn.Write([]byte(ackPkt)); err != nil {
+		stdlog.Println("Rcs MZ(RMGP) - REPORT ACK 전송 실패 :", err)
+		mzReportSession.closeConn()
+		return
+	}
+
+	// 2. DB 업데이트는 비동기 워커 채널로 전달
+	mzReportCh <- mzReportJob{
+		rcsKey:  rcsKey,
+		resCode: resCode,
+		resData: resData,
+	}
+}
+
+// 워커에서 실행되는 DB 업데이트 (중복 리포트 방어 포함)
+func updateMzReportDB(job mzReportJob) {
+	db := databasepool.DB
+	stdlog := config.Stdlog
+
+	var finalStatus, finalError string
+	if job.resCode == "1000" {
+		finalStatus = "success"
+		finalError = ""
+	} else {
+		finalStatus = "fail"
+		finalError = fmt.Sprintf("[%s] %s", job.resCode, job.resData)
+	}
+
+	// 이미 처리 중('P')이거나 완료('Y')된 건은 다시 'P'로 덮어쓰지 않음 (중복 카운트/대체발송 원천 차단)
+	updSql := `UPDATE RCS_MESSAGE_RESULT
+	           SET result_status = ?, result_error = ?, proc = 'P'
+	           WHERE rcs_id = ? AND platform = 'MZ' AND IFNULL(proc, '') NOT IN ('P', 'Y')`
+	res, dbErr := db.Exec(updSql, finalStatus, finalError, removeFirstChar(job.rcsKey))
+	if dbErr != nil {
+		stdlog.Println("Rcs MZ(RMGP) - Update 에러 :", dbErr)
+		return
+	}
+
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		stdlog.Printf("Rcs MZ(RMGP) - 중복/기처리 리포트 무시 [KEY=%s]", job.rcsKey)
+	}
+}
+
+// RMGP REPORT 세션 리스너 (기존 HTTP GET 폴링 역할을 대체)
+func listenReportMZ(ctx context.Context) {
+	defer func() {
+		if r := recover(); r != nil {
+			config.Stdlog.Println("Rcs MZ(RMGP) - listenReportMZ panic : ", r)
+			mzReportSession.closeConn()
+		}
+	}()
+
+	if err := mzReportSession.ensureConnected(); err != nil {
+		config.Stdlog.Println("Rcs MZ(RMGP) - REPORT 세션 연결 실패 (재시도 예정) :", err)
+		return
+	}
+
+	config.Stdlog.Println("Rcs MZ(RMGP) - REPORT 세션 연결 완료, 리포트 수신 대기 중...")
+	lastPing := time.Now()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+
+		frame, err := mzReportSession.readFrame(20 * time.Second)
+		if err != nil {
+			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+				if time.Since(lastPing) >= 30*time.Second {
+					pingPkt := fmt.Sprintf("BEGIN PING\r\nKEY:%d\r\nEND\r\n", time.Now().Unix())
+					_ = mzReportSession.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+					if _, wErr := mzReportSession.conn.Write([]byte(pingPkt)); wErr != nil {
+						mzReportSession.closeConn()
+						return
+					}
+					lastPing = time.Now()
+				}
+				continue
+			}
+
+			config.Stdlog.Println("Rcs MZ(RMGP) - REPORT 수신 중 연결 종료 :", err)
+			mzReportSession.closeConn()
+			return
+		}
+
+		switch frame.Header {
+		case "PING":
+			pongPkt := fmt.Sprintf("BEGIN PONG\r\nKEY:%s\r\nEND\r\n", frame.Data["KEY"])
+			_ = mzReportSession.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			_, _ = mzReportSession.conn.Write([]byte(pongPkt))
+
+		case "PONG":
+			// 정상 연결 유지
+
+		case "REPORT":
+			handleMzReportFrame(frame)
+		}
+	}
+}
+
+// 수신한 BEGIN REPORT 프레임을 파싱하여 RCS_MESSAGE_RESULT 테이블을 proc = 'P' 로 업데이트
+// func handleMzReportFrame(frame *RmgpFrame) {
+// 	config.Stdlog.Printf("Rcs MZ(RMGP) - REPORT 원문 수신: %+v", frame.Data)
+// 	db := databasepool.DB
+// 	stdlog := config.Stdlog
+
+// 	rcsKey := frame.Data["KEY"]   // 발송 시 보냈던 KEY (rcs_id)
+// 	resCode := frame.Data["CODE"] // 결과 코드 (1000: 성공, 그 외 실패)
+// 	resData := frame.Data["DATA"] // 결과 상세 설명
+
+// 	if rcsKey == "" {
+// 		return
+// 	}
+
+// 	var finalStatus, finalError string
+// 	if resCode == "1000" {
+// 		finalStatus = "success"
+// 		finalError = ""
+// 	} else {
+// 		finalStatus = "fail"
+// 		finalError = fmt.Sprintf("[%s] %s", resCode, resData)
+// 	}
+
+// 	// 기존 정산 쿼리(ifnull(rmr.result_status, rmr.status))와 완벽 호환되도록 result_status, result_error 업데이트
+// 	updSql := `UPDATE RCS_MESSAGE_RESULT 
+// 	           SET result_status = ?, result_error = ?, proc = 'P' 
+// 	           WHERE rcs_id = ? AND platform = 'MZ'`
+// 	_, dbErr := db.Exec(updSql, finalStatus, finalError, removeFirstChar(rcsKey))
+// 	if dbErr != nil {
+// 		stdlog.Println("Rcs MZ(RMGP) - Update 에러 :", dbErr)
+// 	}
+
+// 	// RMGP 규격에 따라 REPORT 수신 후 반드시 서버로 BEGIN ACK 응답 전송
+// 	ackPkt := fmt.Sprintf("BEGIN ACK\r\nKEY:%s\r\nCODE:100\r\nDATA:Success\r\nEND\r\n", rcsKey)
+// 	_ = mzReportSession.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+// 	if _, err := mzReportSession.conn.Write([]byte(ackPkt)); err != nil {
+// 		stdlog.Println("Rcs MZ(RMGP) - REPORT ACK 전송 실패 :", err)
+// 		mzReportSession.closeConn()
+// 	}
+// }
+
+// proc = 'P' 상태인 데이터들을 조회하여 정산(환불) 및 대체발송(Fallback) 수행
 func resultProcMZ(wg *sync.WaitGroup) {
 	defer wg.Done()
 	defer func() {
 		if r := recover(); r != nil {
 			config.Stdlog.Println("Rcs MZ - resultProcMZ panic : ", r)
-			// DB Ping 등 복구 로직
+			if err, ok := r.(error); ok {
+				if s.Contains(err.Error(), "connection refused") {
+					for {
+						config.Stdlog.Println("Rcs MZ - resultProcMZ send ping to DB")
+						if dbErr := databasepool.DB.Ping(); dbErr == nil {
+							break
+						}
+						time.Sleep(10 * time.Second)
+					}
+				}
+			}
 		}
 	}()
 
 	db := databasepool.DB
 	stdlog := config.Stdlog
-
-	// 1. 발송은 완료(proc='N')되었으나 결과처리가 안된 MZ 데이터 조회
-	sqlStr := "SELECT rcs_id, msg_id, user_contact, msg_group_id, megabird_msg_grp_no FROM RCS_MESSAGE_RESULT WHERE proc = 'N' AND platform = 'MZ' LIMIT 500"
-
-	rows, err := db.Query(sqlStr)
-	if err != nil {
-		stdlog.Println("Rcs MZ - Select 오류 :", err)
-		time.Sleep(1 * time.Second)
-		return
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var rcsID, msgID, userContact, msgGroupID sql.NullString
-		var megabirdMsgGrpNo int64
-
-		err := rows.Scan(&rcsID, &msgID, &userContact, &msgGroupID, &megabirdMsgGrpNo)
-		if err != nil || megabirdMsgGrpNo == 0 {
-			continue
-		}
-
-		// 2. 메가버드 API 호출 (GET 방식, Authorization 필수)
-		queryUrl := fmt.Sprintf("https://api.megabird.com/v1/openapi/message/receiver/%d", megabirdMsgGrpNo)
-		
-		resp, err := config.Client.R().
-			SetHeaders(map[string]string{
-				"Content-Type":  "application/json",
-				"Authorization": config.Conf.MZRCSKEY, // 💡 문서 누락분 완벽 적용
-			}).
-			Get(queryUrl)
-
-		if err != nil {
-			stdlog.Println("Rcs MZ - 결과 조회 API 호출 에러 :", err)
-			continue
-		}
-
-		var mzResp MegabirdResultResponse
-		json.Unmarshal(resp.Body(), &mzResp)
-
-		if mzResp.Code == "0000" && len(mzResp.Result.Result) > 0 {
-			// 단건 발송이므로 첫 번째 결과만 확인
-			resDetail := mzResp.Result.Result[0]
-			
-			var finalStatus, finalError string
-
-			// 💡 3. MTC(성공), MTF(실패) 판별하여 기존 KT 상태값(success, fail)으로 스위칭
-			if resDetail.SndStsCd == "MTC" {
-				finalStatus = "success"
-			} else if resDetail.SndStsCd == "MTF" {
-				finalStatus = "fail"
-				finalError = resDetail.SndStsCzCmt
-			} else {
-				// MTC, MTF 외의 상태(대기 중 등)는 이번 턴에 처리하지 않고 스킵
-				continue 
-			}
-
-			// 4. RCS_MESSAGE_RESULT 테이블 상태 업데이트
-			updSql := `UPDATE RCS_MESSAGE_RESULT 
-			           SET result_status = ?, result_error = ?, proc = 'P' 
-			           WHERE rcs_id = ? AND platform = 'MZ'`
-			_, dbErr := db.Exec(updSql, finalStatus, finalError, rcsID.String)
-			
-			if dbErr != nil {
-				stdlog.Println("Rcs MZ - Update 에러 :", dbErr)
-			}
-		}
-	}
 
 	groupsql := "select distinct msg_group_id as mst_id, wms.send_mem_id as usermem_id from RCS_MESSAGE_RESULT rmr inner join cb_wt_msg_sent wms on rmr.msg_group_id = wms.mst_id where rmr.proc = 'P' and rmr.platform = 'MZ'"
 
@@ -164,10 +309,10 @@ func resultProcMZ(wg *sync.WaitGroup) {
 			lgummsStrs = nil //LGU LMS/MMS Table Insert 용
 			lgummsValues = nil
 
-			nnsmsStrs = nil //스마트미 SMS Table Insert 용
+			nnsmsStrs = nil //나노 SMS Table Insert 용
 			nnsmsValues = nil
 
-			nnmmsStrs = nil //스마트미 LMS/MMS Table Insert 용
+			nnmmsStrs = nil //나노 LMS/MMS Table Insert 용
 			nnmmsValues = nil
 
 			tntsmsStrs = nil //SMTNT SMS Table Insert 용
@@ -191,13 +336,13 @@ func resultProcMZ(wg *sync.WaitGroup) {
 				SELECT
 					rmr.msg_id as msgid
 					,rmr.user_contact as phnstr
-					,rmr.chatbot_id as  sms_sender
+					,rmr.chatbot_id as sms_sender
 					,rmr.body
 					,rmr.msg_group_id as remark4
 					,'00000000000000' as reserve_dt
 					,(select mem_userid from cb_member cm where cm.mem_id = wms.mst_mem_id) as userid
-					,ifnull(rmr.result_status, rmr.status)  as res_status
-					,ifnull(rmr.result_error,rmr.error) as res_error
+					,ifnull(rmr.result_status, rmr.status) as res_status
+					,ifnull(rmr.result_error, rmr.error) as res_error
 					,rmr.service_type
 					,(SELECT mi.origin1_path FROM cb_mms_images mi where wms.mst_mms_content = mi.mms_id and length(mst_mms_content ) > 5 ) as mms_file1
 					,(SELECT mi.origin2_path FROM cb_mms_images mi where wms.mst_mms_content = mi.mms_id and length(mst_mms_content ) > 5 ) as mms_file2
@@ -210,8 +355,8 @@ func resultProcMZ(wg *sync.WaitGroup) {
 					,wms.mst_lms_content 
 				FROM
 					RCS_MESSAGE_RESULT rmr 
-			   inner join
-			   	cb_wt_msg_sent wms on rmr.msg_group_id = wms.mst_id 
+				inner join
+					cb_wt_msg_sent wms on rmr.msg_group_id = wms.mst_id 
 				where
 					rmr.proc = 'P'
 					and rmr.msg_group_id = ?
@@ -221,17 +366,12 @@ func resultProcMZ(wg *sync.WaitGroup) {
 			if err != nil {
 				stdlog.Println("Rcs MZ - 결과 처리 Select 오류 ", err)
 			} else {
-				defer resrows.Close()
-
 				var msgid, phnstr, sms_sender, body, remark4, reserve_dt, userid, res_status, res_error, service_type, mms_file1, mms_file2, mms_file3, mst_sent_voucher, send_mem_id, mst_type2, mst_type3, msr_exptime, mst_lms_content sql.NullString
 
 				amtsStrs := []string{}
 				amtsValues := []interface{}{}
 
 				var amtinsstr = ""
-
-				amtsStrs = nil
-				amtsValues = nil
 
 				for resrows.Next() {
 
@@ -326,13 +466,12 @@ func resultProcMZ(wg *sync.WaitGroup) {
 						}
 
 						amtsValues = append(amtsValues, amount)
-
 						amtsValues = append(amtsValues, memo)
 						amtsValues = append(amtsValues, msgid.String+"/"+phnstr.String)
 						amtsValues = append(amtsValues, payback*-1)
 						amtsValues = append(amtsValues, admin_amt*-1)
 
-						var rcsBody RcsBody
+						var rcsBody KtBodyStruct
 						json.Unmarshal([]byte(body.String), &rcsBody)
 						if s.Contains(mst_type3.String, "wc") && s.EqualFold(msr_exptime.String, "Y") {
 
@@ -786,7 +925,7 @@ func resultProcMZ(wg *sync.WaitGroup) {
 								amtsValues = append(amtsValues, msgid.String+"/"+phnstr.String)
 								amtsValues = append(amtsValues, payback)
 								amtsValues = append(amtsValues, admin_amt)
-							} 
+							}
 						} else if s.Contains(mst_type3.String, "we") && s.EqualFold(msr_exptime.String, "Y") {
 
 							stdlog.Println("Rcs MZ - 발송 실패 -> WEB(E) 발송 처리 ", mst_type3.String, msr_exptime.String, msgid.String)
@@ -914,142 +1053,98 @@ func resultProcMZ(wg *sync.WaitGroup) {
 					}
 
 					db.Exec("update RCS_MESSAGE_RESULT set proc='Y' where msg_group_id = ? and proc='P' and msg_id = ?", mst_id.String, msgid.String)
-
 				}
+				resrows.Close() // 💡 루프 내 즉시 Close 처리로 DB 커서 누수 방지
 
 				if len(ossmsStrs) > 0 {
 					stmt := fmt.Sprintf("insert into OShotSMS(Sender,Receiver,Msg,URL,ReserveDT,TimeoutDT,SendResult,mst_id,cb_msg_id ) values %s", s.Join(ossmsStrs, ","))
 					_, err := db.Exec(stmt, ossmsValues...)
-
 					if err != nil {
 						stdlog.Println("Rcs MZ - 스마트미 SMS Table Insert 처리 중 오류 발생 " + err.Error())
 					}
-
-					ossmsStrs = nil
-					ossmsValues = nil
 				}
 
 				if len(osmmsStrs) > 0 {
 					stmt := fmt.Sprintf("insert into OShotMMS(MsgGroupID,Sender,Receiver,Subject,Msg,ReserveDT,TimeoutDT,SendResult,File_Path1,File_Path2,File_Path3,mst_id,cb_msg_id ) values %s", s.Join(osmmsStrs, ","))
 					_, err := db.Exec(stmt, osmmsValues...)
-
 					if err != nil {
 						stdlog.Println("Rcs MZ - 스마트미 LMS Table Insert 처리 중 오류 발생 " + err.Error())
 					}
-
-					osmmsStrs = nil
-					osmmsValues = nil
 				}
 
 				if len(lgusmsStrs) > 0 {
 					stmt := fmt.Sprintf("insert into LG_SC_TRAN(TR_SENDDATE,TR_PHONE,TR_CALLBACK, TR_MSG, TR_ETC1, TR_ETC2, TR_ETC3, TR_KISAORIGCODE) values %s", s.Join(lgusmsStrs, ","))
 					_, err := db.Exec(stmt, lgusmsValues...)
-
 					if err != nil {
 						stdlog.Println("Rcs MZ - LGU SMS Table Insert 처리 중 오류 발생 " + err.Error())
 					}
-
-					lgusmsStrs = nil
-					lgusmsValues = nil
 				}
 
 				if len(lgummsStrs) > 0 {
 					stmt := fmt.Sprintf("insert into LG_MMS_MSG(SUBJECT, PHONE, CALLBACK, REQDATE, MSG, FILE_CNT, FILE_PATH1, FILE_PATH2, FILE_PATH3, ETC1, ETC2, ETC3, KISA_ORIGCODE) values %s", s.Join(lgummsStrs, ","))
 					_, err := db.Exec(stmt, lgummsValues...)
-
 					if err != nil {
 						stdlog.Println("Rcs MZ - LGU LMS Table Insert 처리 중 오류 발생 " + err.Error())
 					}
-
-					lgummsStrs = nil
-					lgummsValues = nil
 				}
 
 				if len(nnsmsStrs) > 0 {
 					stmt := fmt.Sprintf("insert into SMS_MSG(TR_CALLBACK,TR_PHONE,TR_MSG,TR_SENDDATE,TR_SENDSTAT,TR_MSGTYPE,TR_ETC9,TR_ETC10,TR_IDENTIFICATION_CODE,TR_ETC8) values %s", s.Join(nnsmsStrs, ","))
 					_, err := db.Exec(stmt, nnsmsValues...)
-
 					if err != nil {
 						stdlog.Println("Rcs MZ - 나노 SMS Table Insert 처리 중 오류 발생 " + err.Error())
 					}
-
-					nnsmsStrs = nil
-					nnsmsValues = nil
 				}
 
 				if len(nnmmsStrs) > 0 {
 					stmt := fmt.Sprintf("insert into MMS_MSG(CALLBACK,PHONE,SUBJECT,MSG,REQDATE,STATUS,FILE_CNT,FILE_PATH1,FILE_PATH2,FILE_PATH3,ETC9,ETC10,IDENTIFICATION_CODE,ETC8) values %s", s.Join(nnmmsStrs, ","))
 					_, err := db.Exec(stmt, nnmmsValues...)
-
 					if err != nil {
 						stdlog.Println("Rcs MZ - 나노 LMS Table Insert 처리 중 오류 발생 " + err.Error())
 					}
-
-					nnmmsStrs = nil
-					nnmmsValues = nil
 				}
 
 				if len(tntsmsStrs) > 0 {
 					stmt := fmt.Sprintf("insert into Msg_Tran(Phone_No,Callback_No,Msg_Type,Send_Time,Save_Time,Message,Reseller_Code,Etc1,Etc2,Etc3) values %s", s.Join(tntsmsStrs, ","))
 					_, err := db.Exec(stmt, tntsmsValues...)
-
 					if err != nil {
 						stdlog.Println("Rcs MZ - SMTNT SMS Table Insert 처리 중 오류 발생 " + err.Error())
 					}
-
-					tntsmsStrs = nil
-					tntsmsValues = nil
 				}
 
 				if len(tntmmsStrs) > 0 {
 					stmt := fmt.Sprintf("insert into Msg_Tran(Phone_No,Callback_No,Msg_Type,Send_Time,Save_Time,Subject,Message,File_Count,File_Type1,File_Type2,File_Type3,File_Name1,File_Name2,File_Name3,Reseller_Code,Etc1,Etc2,Etc3) values %s", s.Join(tntmmsStrs, ","))
 					_, err := db.Exec(stmt, tntmmsValues...)
-
 					if err != nil {
 						stdlog.Println("Rcs MZ - SMTNT LMS Table Insert 처리 중 오류 발생 " + err.Error())
 					}
-
-					tntmmsStrs = nil
-					tntmmsValues = nil
 				}
 
 				if len(jjsmsStrs) > 0 {
 					stmt := fmt.Sprintf("insert into MTMSG_DATA(CALL_TO,CALL_FROM,MSG_TYPE,SUBJECT,MESSAGE,IDENTIFIER,DHN_ETC1,DHN_ETC2,DHN_ETC3) values %s", s.Join(jjsmsStrs, ","))
 					_, err := db.Exec(stmt, jjsmsValues...)
-
 					if err != nil {
 						stdlog.Println("Rcs MZ - JJ SMS Table Insert 처리 중 오류 발생 " + err.Error())
 					}
-
-					jjsmsStrs = nil
-					jjsmsValues = nil
 				}
 
 				if len(jjmmsStrs) > 0 {
 					stmt := fmt.Sprintf("insert into MTMSG_DATA(CALL_TO,CALL_FROM,MSG_TYPE,SUBJECT,MESSAGE,FILE_NAME1,FILE_NAME2,FILE_NAME3,IDENTIFIER,DHN_ETC1,DHN_ETC2,DHN_ETC3) values %s", s.Join(jjmmsStrs, ","))
 					_, err := db.Exec(stmt, jjmmsValues...)
-
 					if err != nil {
 						stdlog.Println("Rcs MZ - JJ LMS Table Insert 처리 중 오류 발생 " + err.Error())
 					}
-
-					jjmmsStrs = nil
-					jjmmsValues = nil
 				}
 
 				if len(amtsStrs) > 0 {
 					stmt := fmt.Sprintf(amtinsstr, s.Join(amtsStrs, ","))
 					_, err := db.Exec(stmt, amtsValues...)
-
 					if err != nil {
 						stdlog.Println("Rcs MZ - AMT Table Insert 처리 중 오류 발생 " + err.Error())
 					}
-
-					amtsStrs = nil
-					amtsValues = nil
 				}
 
-				db.Exec("update cb_wt_msg_sent set mst_rcs = ifnull(mst_rcs,0) + ?,mst_err_rcs = ifnull(mst_err_rcs,0) + ?, mst_wait = mst_wait - ?  where mst_id=?", scnt, ecnt, (ecnt + scnt), mst_id.String)
+				db.Exec("update cb_wt_msg_sent set mst_rcs = ifnull(mst_rcs,0) + ?,mst_err_rcs = ifnull(mst_err_rcs,0) + ?, mst_wait = mst_wait - ? where mst_id=?", scnt, ecnt, (ecnt + scnt), mst_id.String)
 
 				stdlog.Println("Rcs MZ - 처리 끝 : (", mst_id.String, " ) 성공 : ", scnt, " / 실패 : ", ecnt)
 			}
@@ -1057,4 +1152,12 @@ func resultProcMZ(wg *sync.WaitGroup) {
 	}
 
 	time.Sleep(1 * time.Second)
+}
+
+func removeFirstChar(s string) string {
+	runes := []rune(s)
+	if len(runes) <= 1 {
+		return ""
+	}
+	return string(runes[1:])
 }

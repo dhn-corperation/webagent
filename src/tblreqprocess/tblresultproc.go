@@ -1543,7 +1543,7 @@ func resProcess(wg *sync.WaitGroup) {
 								cb_msg_message = "결과 수신대기"
 								switch mem_resend {
 								case "RCS":
-									var rcsTemplate, rcsBrand, rcsDatetime, rcsKind, rcsContent, rcsBtn1, rcsBtn2, rcsBtn3, rcsBtn4, rcsBtn5, rcsChatbotID, rcsBtns, rcsBody, rcsBrandkey, rcsPlatform sql.NullString
+									var rcsTemplate, rcsBrand, rcsDatetime, rcsKind, rcsContent, rcsBtn1, rcsBtn2, rcsBtn3, rcsBtn4, rcsBtn5, rcsChatbotID, rcsBtns, rcsBody, rcsBrandkey, rcsPlatform, brandId sql.NullString
 
 									cb_msg_message_type = "rc"
 									cb_msg_code = "RCS"
@@ -1552,28 +1552,29 @@ func resProcess(wg *sync.WaitGroup) {
 
 									rcsRowSql := `
 											SELECT
-												msr_template
-											  , msr_brand
-											  , msr_datetime
-											  , msr_kind
-											  , msr_content
-											  , msr_button1
-											  , msr_button2
-											  , msr_button3
-											  , msr_button4
-											  , msr_button5
-											  , msr_chatbotid
-											  , msr_button
-											  , msr_body
-											  , msr_brandkey
-											  , msr_platform
+												a.msr_template
+											  , a.msr_brand
+											  , a.msr_datetime
+											  , a.msr_kind
+											  , a.msr_content
+											  , a.msr_button1
+											  , a.msr_button2
+											  , a.msr_button3
+											  , a.msr_button4
+											  , a.msr_button5
+											  , a.msr_chatbotid
+											  , a.msr_button
+											  , a.msr_body
+											  , a.msr_brandkey
+											  , a.msr_platform
+											  , (select b.brd_brand from cb_wt_brand b where a.msr_brandkey = b.brd_brand_key limit 1) brand_id
 											FROM
-												cb_wt_msg_rcs
+												cb_wt_msg_rcs a
 											WHERE
-												msr_mst_id = ?`
+												a.msr_mst_id = ?`
 
 									if conf.RCS {
-										err = db.QueryRow(rcsRowSql, ressendkey.String).Scan(&rcsTemplate, &rcsBrand, &rcsDatetime, &rcsKind, &rcsContent, &rcsBtn1, &rcsBtn2, &rcsBtn3, &rcsBtn4, &rcsBtn5, &rcsChatbotID, &rcsBtns, &rcsBody, &rcsBrandkey, &rcsPlatform)
+										err = db.QueryRow(rcsRowSql, ressendkey.String).Scan(&rcsTemplate, &rcsBrand, &rcsDatetime, &rcsKind, &rcsContent, &rcsBtn1, &rcsBtn2, &rcsBtn3, &rcsBtn4, &rcsBtn5, &rcsChatbotID, &rcsBtns, &rcsBody, &rcsBrandkey, &rcsPlatform, &brandId)
 										if err != nil {
 											errlog.Println("tblresultproc - RCS Table 조회 중 중 오류 발생 err : ", err)
 											errlog.Println("tblresultproc - msr_mst_id : ", ressendkey.String, " / sql : ", rcsRowSql)
@@ -1662,7 +1663,7 @@ func resProcess(wg *sync.WaitGroup) {
 										}
 									}
 
-									rcsStrs = append(rcsStrs, "(?,?,'0',?,'rcs',?,?,?,?,1,'0',null,1,?,?,?,?)")
+									rcsStrs = append(rcsStrs, "(?,?,'0',?,'rcs',?,?,?,?,1,'0',null,1,?,?,?,?,?)")
 									rcsValues = append(rcsValues, msgid.String)
 									rcsValues = append(rcsValues, phnstr)
 									rcsValues = append(rcsValues, remark4.String)
@@ -1674,6 +1675,7 @@ func resProcess(wg *sync.WaitGroup) {
 									rcsValues = append(rcsValues, rcsBtns.String)
 									rcsValues = append(rcsValues, rcsBrandkey.String)
 									rcsValues = append(rcsValues, rcsPlatform.String)
+									rcsValues = append(rcsValues, brandId.String)
 								case "SMART":
 									cb_msg_message_type = "sm"
 									cb_msg_code = "SMT"
@@ -2922,7 +2924,7 @@ func resProcess(wg *sync.WaitGroup) {
 			}
 
 			if len(rcsStrs) >= 1000 {
-				stmt := fmt.Sprintf("insert into RCS_MESSAGE(msg_id, user_contact, schedule_type, msg_group_id, msg_service_type, chatbot_id,agency_id, messagebase_id, service_type, expiry_option ,header  ,footer  ,copy_allowed ,body, buttons, brand_key, platform) values %s", s.Join(rcsStrs, ","))
+				stmt := fmt.Sprintf("insert into RCS_MESSAGE(msg_id, user_contact, schedule_type, msg_group_id, msg_service_type, chatbot_id,agency_id, messagebase_id, service_type, expiry_option ,header  ,footer  ,copy_allowed ,body, buttons, brand_key, platform, brand_id) values %s", s.Join(rcsStrs, ","))
 				_, err := db.Exec(stmt, rcsValues...)
 
 				if err != nil {
@@ -3144,7 +3146,7 @@ func resProcess(wg *sync.WaitGroup) {
 		}
 
 		if len(rcsStrs) > 0 {
-			stmt := fmt.Sprintf("insert into RCS_MESSAGE(msg_id, user_contact, schedule_type, msg_group_id, msg_service_type, chatbot_id,agency_id, messagebase_id, service_type, expiry_option ,header  ,footer  ,copy_allowed ,body, buttons, brand_key, platform) values %s", s.Join(rcsStrs, ","))
+			stmt := fmt.Sprintf("insert into RCS_MESSAGE(msg_id, user_contact, schedule_type, msg_group_id, msg_service_type, chatbot_id,agency_id, messagebase_id, service_type, expiry_option ,header  ,footer  ,copy_allowed ,body, buttons, brand_key, platform, brand_id) values %s", s.Join(rcsStrs, ","))
 			_, err := db.Exec(stmt, rcsValues...)
 
 			if err != nil {

@@ -18,6 +18,7 @@ type Config struct {
 
 	REFUND       bool
 	RCS          bool
+
 	
 	RESULTTABLE  string
 	REQTABLE1    string
@@ -33,7 +34,13 @@ type Config struct {
 
 	KISACODE     string
 
+	MZRCS          bool
 	MZRCSKEY     string
+	MZRCSPREFIX  string
+	MZRCSADDR    string
+	MZRCSUSER    string
+	MZRCSPASS    string
+	MZRCSVER     string
 }
 
 var Conf Config

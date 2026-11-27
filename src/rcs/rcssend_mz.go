@@ -1,6 +1,7 @@
 package rcs
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -13,18 +14,36 @@ import (
 	"webagent/src/databasepool"
 )
 
-// 메가버드 API 키 (설정에서 관리)
-const MegabirdSendUrl = "https://api.megabird.com/v1/openapi/rcs/send"
+var mzSendSession = &RmgpSession{line: "SEND"}
 
+// 1. 발송 프로세스 스케줄러 진입점
 func ProcessMZ(ctx context.Context) {
-	config.Stdlog.Println("Rcs MZ(Megabird) - 발송 프로세스 시작")
+	config.Stdlog.Println("Rcs MZ(RMGP) - 발송 프로세스 시작")
+
+	// 유휴 시 30초마다 PING 송신하여 SEND 세션 유지
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				sendMzPing()
+			}
+		}
+	}()
+
 	var wg sync.WaitGroup
 	for {
 		select {
 		case <-ctx.Done():
-			config.Stdlog.Println("Rcs MZ(Megabird) - process가 15초 후에 종료")
+			config.Stdlog.Println("Rcs MZ(RMGP) - process가 15초 후에 종료")
 			time.Sleep(15 * time.Second)
-			config.Stdlog.Println("Rcs MZ(Megabird) - process 종료 완료")
+			mzSendSession.mu.Lock()
+			mzSendSession.closeConn()
+			mzSendSession.mu.Unlock()
+			config.Stdlog.Println("Rcs MZ(RMGP) - process 종료 완료")
 			return
 		default:
 			wg.Add(1)
@@ -34,15 +53,34 @@ func ProcessMZ(ctx context.Context) {
 	}
 }
 
+// PING 송신 및 PONG 수신 (연결 유지용)
+func sendMzPing() {
+	mzSendSession.mu.Lock()
+	defer mzSendSession.mu.Unlock()
+
+	if !mzSendSession.isReady || mzSendSession.conn == nil {
+		return
+	}
+	pingPkt := fmt.Sprintf("BEGIN PING\r\nKEY:%d\r\nEND\r\n", time.Now().Unix())
+	_ = mzSendSession.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if _, err := mzSendSession.conn.Write([]byte(pingPkt)); err != nil {
+		mzSendSession.closeConn()
+		return
+	}
+	if _, err := mzSendSession.readFrame(5 * time.Second); err != nil {
+		mzSendSession.closeConn()
+	}
+}
+
 func rcsProcessMZ(wg *sync.WaitGroup) {
 	defer wg.Done()
 	defer func() {
 		if r := recover(); r != nil {
-			config.Stdlog.Println("Rcs MZ - rcssend panic 발생 원인 : ", r)
+			config.Stdlog.Println("Rcs MZ(RMGP) - rcssend panic 발생 원인 : ", r)
 			if err, ok := r.(error); ok {
 				if strings.Contains(err.Error(), "connection refused") {
 					for {
-						config.Stdlog.Println("Rcs MZ - rcssend send ping to DB")
+						config.Stdlog.Println("Rcs MZ(RMGP) - rcssend send ping to DB")
 						if dbErr := databasepool.DB.Ping(); dbErr == nil {
 							break
 						}
@@ -52,11 +90,17 @@ func rcsProcessMZ(wg *sync.WaitGroup) {
 			}
 		}
 	}()
+
 	var db = databasepool.DB
 	var stdlog = config.Stdlog
 
-	// 🚀 platform = 'MZ' 인 데이터 500건씩 조회
-	reqsql := "SELECT rcs_id, msg_id, user_contact, schedule_type, msg_group_id, msg_service_type, chatbot_id, agency_id, messagebase_id, service_type, expiry_option, header, footer, copy_allowed, body, buttons, agency_key, (select distinct brd_brand from cb_wt_brand b where a.brand_key = b.brd_brand_key) as brandId FROM RCS_MESSAGE a WHERE platform = 'MZ' ORDER BY rcs_id LIMIT 0, 500"
+	// platform = 'MZ' 인 데이터 500건씩 조회
+	reqsql := `SELECT rcs_id, msg_id, user_contact, schedule_type, msg_group_id, msg_service_type,
+	                  chatbot_id, agency_id, messagebase_id, service_type, expiry_option, header,
+	                  footer, copy_allowed, body, buttons, agency_key, brand_key, brand_id
+	           FROM RCS_MESSAGE
+	           WHERE platform = 'MZ'
+	           ORDER BY rcs_id LIMIT 0, 500`
 
 	reqrows, err := db.Query(reqsql)
 	if err != nil {
@@ -64,279 +108,240 @@ func rcsProcessMZ(wg *sync.WaitGroup) {
 	}
 	defer reqrows.Close()
 
+	resinsStrs := []string{}
+	resinsValues := []interface{}{}
+	resinsquery := `INSERT IGNORE INTO RCS_MESSAGE_RESULT(
+		rcs_id, msg_id, user_contact, schedule_type, msg_group_id, msg_service_type,
+		chatbot_id, agency_id, messagebase_id, service_type, expiry_option, header,
+		footer, copy_allowed, body, buttons, status, sentTime, timestamp, error, proc, platform, brand_id
+	) VALUES %s`
+
+	delrcsids := []interface{}{}
 	var procCount int = 0
-	resultChan := make(chan resultStr, 500)
-	var reswg sync.WaitGroup
 
 	for reqrows.Next() {
 		var rcsID, expiryOpt, header string
-		var msgID, userContact, msgGroupID, msgServiceType, chatbotID, agencyID, messageBaseID, serviceType, footer, body, buttons, agencyKey, brandId sql.NullString
+		var msgID, userContact, msgGroupID, msgServiceType, chatbotID, agencyID, messageBaseID, serviceType, footer, body, buttons, agencyKey, brandKey, brandId sql.NullString
 		var scheduleType int
 		var copyAllowed int
 
-		err := reqrows.Scan(&rcsID, &msgID, &userContact, &scheduleType, &msgGroupID, &msgServiceType, &chatbotID, &agencyID, &messageBaseID, &serviceType, &expiryOpt, &header, &footer, &copyAllowed, &body, &buttons, &agencyKey, &brandId)
+		err := reqrows.Scan(
+			&rcsID, &msgID, &userContact, &scheduleType, &msgGroupID, &msgServiceType,
+			&chatbotID, &agencyID, &messageBaseID, &serviceType, &expiryOpt, &header,
+			&footer, &copyAllowed, &body, &buttons, &agencyKey, &brandKey, &brandId,
+		)
 		if err != nil {
 			continue
 		}
 
-		// 1. KT DB 데이터를 Megabird 규격으로 매핑
-		reqData := MegabirdRcsRequest{
-			MessageBaseID: messageBaseID.String,
-			BrandID:       brandId.String, // 메가버드는 brandId 필수
-			SnPhnum:       chatbotID.String, // 발신번호 (chatbot_id 매핑)
-			MessageReceiverList: []MegabirdReceiver{
-				{Mbnum: userContact.String},
-			},
-			ExpiryOpt:   expiryOpt,
-			SubTxtUseYn: "N",
-			MsgMetaData: map[string]interface{}{
-				"rcs_id": rcsID,
-				"msg_id": msgID.String,
-			},
-		}
-
-		// RcsMsgType 변환 (DB의 RCSLMS -> 메가버드의 RCL)
+		// 1. TYPE 매핑 (RCS: SMS, RCL: LMS, RCM: MMS, RCD: 서술형 템플릿)
+		// 1. TYPE 및 기본 MSGBID 매핑
+		rmgpType := "RCS"
 		svcType := strings.ToUpper(serviceType.String)
 		if strings.Contains(svcType, "LMS") {
-			reqData.RcsMsgType = "RCL"
+			rmgpType = "RCL"
 		} else if strings.Contains(svcType, "MMS") {
-			reqData.RcsMsgType = "RCM"
+			rmgpType = "RCM"
+		}
+
+		// 2. PHONE 숫자만 추출 (하이픈/공백 제거)
+		cleanPhone := strings.NewReplacer("-", "", " ", "").Replace(userContact.String)
+
+		// 3. EXPIRYOPT 매핑 (1: 24h, 2: 40sec, 3: 3min, 4: 1h)
+		expOpt := strings.TrimSpace(expiryOpt)
+		if expOpt == "" {
+			expOpt = "1"
+		}
+
+		// 4. Body (JSON) 파싱 -> 통합 RCS MESSAGE JSON 조립
+		var parsedBody map[string]interface{}
+		var msgBody RmgpMessageBody
+		if body.Valid && body.String != "" {
+			_ = json.Unmarshal([]byte(body.String), &parsedBody)
+			if v, ok := parsedBody["description"].(string); ok {
+				msgBody.Description = v
+			}
+			// 💡 통합 SMS(RCS / RPSSAXX001)는 title 미지원이므로 RCL, RCM일 때만 title 세팅
+			if rmgpType != "RCS" {
+				if v, ok := parsedBody["title"].(string); ok {
+					msgBody.Title = v
+				}
+			}
+			// 💡 통합 MMS(RCM)인 경우 media에 maapfile://{fileKey} 세팅
+			if rmgpType == "RCM" {
+				mediaVal := ""
+				if v, ok := parsedBody["media"].(string); ok {
+					mediaVal = v
+				} else if v, ok := parsedBody["mediaUrl"].(string); ok {
+					mediaVal = v
+				}
+				if mediaVal != "" && !strings.HasPrefix(mediaVal, "maapfile://") {
+					mediaVal = "maapfile://" + mediaVal
+				}
+				msgBody.Media = mediaVal
+			}
+		}
+
+		payload := RmgpMessagePayload{
+			Body: msgBody,
+		}
+
+		// 5. BUTTON 처리: Base64 없이 MESSAGE JSON 내부 buttons 배열로 압축(줄바꿈 제거)하여 삽입
+		rawBtn := strings.TrimSpace(buttons.String)
+		if buttons.Valid && len(rawBtn) > 2 && rawBtn != "[]" && rawBtn != "{}" {
+			var compactBtn bytes.Buffer
+			if err := json.Compact(&compactBtn, []byte(rawBtn)); err == nil {
+				payload.Buttons = json.RawMessage(compactBtn.Bytes())
+			}
+		}
+
+		var jsonBuf bytes.Buffer
+		enc := json.NewEncoder(&jsonBuf)
+		enc.SetEscapeHTML(false)
+		_ = enc.Encode(payload)
+		msgJsonStr := strings.TrimRight(jsonBuf.String(), "\r\n") // Encode가 붙이는 끝 개행 제거
+
+		pkt := RmgpRcsPacket{
+			Type:      rmgpType,
+			Key:       rcsID,
+			Phone:     cleanPhone,
+			Callback:  chatbotID.String,
+			Header:    "0", // 💡 v1.2.0 규격: 광고 메시지도 무조건 0 고정
+			Message:   msgJsonStr,
+			AgencyID:  agencyID.String,
+			AgencyKey: agencyKey.String,
+			BrID:      brandId.String,
+			BrKey:     brandKey.String,
+			MsgbID:    messageBaseID.String,
+			ExpiryOpt: expOpt,
+		}
+
+		// 7. RMGP TCP 전송 및 ACK 응답 수신
+		code, dataMsg, sendErr := sendRcsViaRMGP(pkt)
+
+		status := "200"
+		proc := "N" // ACK 성공 시 'N'으로 넣어두고, 이후 REPORT 세션에서 최종 결과(1000 등) 수신 시 'P'로 업데이트
+		errMsg := ""
+
+		if sendErr != nil {
+			status = "fail"
+			proc = "P"
+			errMsg = sendErr.Error()
+			stdlog.Printf("Rcs MZ(RMGP) - 전송/수신 에러 [rcs_id=%s, group=%s]: %v", rcsID, msgGroupID.String, sendErr)
+		} else if code != "100" {
+			// ACK 거절 (300~500번대 에러) -> 즉시 실패 확정
+			status = "fail"
+			proc = "P"
+			errMsg = fmt.Sprintf("[%s] %s", code, dataMsg)
+			stdlog.Printf("Rcs MZ(RMGP) - ACK 거절 [rcs_id=%s, group=%s, code=%s, data=%s, msgid=%s]", rcsID, msgGroupID.String, code, dataMsg, msgID.String)
 		} else {
-			reqData.RcsMsgType = "RCS"
+			stdlog.Printf("Rcs MZ(RMGP) - ACK 성공 [rcs_id=%s, group=%s, msgid=%s]", rcsID, msgGroupID.String, msgID.String)
 		}
 
-		if header == "1" {
-			reqData.AdIncluYn = "Y"
-		} else {
-			reqData.AdIncluYn = "N"
-		}
+		resinsStrs = append(resinsStrs, "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,now(),now(),?,?,?,?)")
+		resinsValues = append(resinsValues,
+			rcsID, msgID.String, userContact.String, fmt.Sprintf("%d", scheduleType),
+			msgGroupID.String, msgServiceType.String, chatbotID.String, agencyID.String,
+			messageBaseID.String, serviceType.String, expiryOpt, header,
+			footer.String, fmt.Sprintf("%d", copyAllowed), body.String, buttons.String,
+			status, errMsg, proc, "MZ", brandId.String,
+		)
 
-		reqData.UseDefault080 = "N"
-
-		if copyAllowed == 1 {
-			reqData.CopyYn = "Y"
-		} else {
-			reqData.CopyYn = "N"
-		}
-
-		// Body (JSON) 파싱
-		var parsedBody KtBodyStruct
-		if body.Valid {
-			json.Unmarshal([]byte(body.String), &parsedBody)
-		}
-
-		// 💡 SMS(RCS 타입)인 경우 제목(Title)을 빈 문자열로 처리하여 JSON에서 완전 제거(omitempty 발동)
-		if reqData.RcsMsgType == "RCS" {
-			parsedBody.Title = ""
-		}
-
-		// 💡 버튼 파싱 (형님이 주신 KT 구조 -> 메가버드 양식 변환)
-		var mzButtons []map[string]interface{}
-		if buttons.Valid && len(buttons.String) > 5 {
-			mzButtons = parseKTButtonsToMegabird(buttons.String) 
-		}
-
-		reqData.RcsContent = MegabirdRcsContent{
-			MsgData: []MegabirdMsgData{
-				{
-					Title:       parsedBody.Title,
-					Description: parsedBody.Description,
-					Buttons:     mzButtons,
-				},
-			},
-		}
-
-		// 2. 비동기 발송 스레드 출발
-		resultMap := map[string]string{
-			"rcs_id":           rcsID,
-			"msg_id":           msgID.String,
-			"user_contact":     userContact.String,
-			"schedule_type":    fmt.Sprintf("%d", scheduleType),
-			"msg_group_id":     msgGroupID.String,
-			"msg_service_type": msgServiceType.String,
-			"chatbot_id":       chatbotID.String,
-			"agency_id":        agencyID.String,
-			"messagebase_id":   messageBaseID.String,
-			"service_type":     serviceType.String,
-			"expiry_option":    expiryOpt,
-			"header":           header,
-			"footer":           footer.String,
-			"copy_allowed":     fmt.Sprintf("%d", copyAllowed),
-			"body":             body.String,
-			"buttons":          buttons.String,
-			"platform":         "MZ",
-		}
-
-		var temp resultStr
-		temp.Result = resultMap
-		reswg.Add(1)
-
-		go sendRcsMZ(&reswg, resultChan, reqData, temp)
+		delrcsids = append(delrcsids, rcsID)
 		procCount++
 	}
 
-	if procCount > 0 {
-		stdlog.Println("Rcs MZ - 발송 요청 : ", procCount, " 건 처리 완료 ")
-	}
-	reswg.Wait()
-	
-	chanCnt := len(resultChan)
-
-	// 💡 메가버드 발송 응답 처리를 위한 Bulk Insert 변수 세팅
-	resinsStrs := []string{}
-	resinsValues := []interface{}{}
-	resinsquery := `insert IGNORE into RCS_MESSAGE_RESULT(
-rcs_id , msg_id , user_contact , schedule_type , msg_group_id , msg_service_type , 
-chatbot_id , agency_id , messagebase_id , service_type , expiry_option , header , 
-footer , copy_allowed , body , buttons , status , sentTime , timestamp , error, proc, platform, megabird_msg_grp_no) 
-values %s`
-
-	delrcsids := []interface{}{}
-
-	// 🚀 큐(Channel)에 담긴 발송 결과 까보기
-	for i := 0; i < chanCnt; i++ {
-		resChan := <-resultChan
-		result := resChan.Result
-
-		var rcsResp MegabirdRcsResponse
-		
-		status := "200"
-		proc := "N"
-		errMsg := ""
-		var msgGrpNo int64 = 0 // 💡 그룹번호 초기화
-
-		json.Unmarshal(resChan.BodyData, &rcsResp)
-
-		if resChan.Statuscode == 200 && rcsResp.Success {
-			status = "200"
-			msgGrpNo = rcsResp.Data.MsgGrpNo // 💡 성공 시 메가버드 번호 추출
-		} else {
-			proc = "P"
-			status = "fail"
-			if len(rcsResp.Description) > 0 {
-				errMsg = rcsResp.Description[0].Message
-			} else {
-				errMsg = rcsResp.Message 
-			}
-		}
-
-		// 💡 2. ?(물음표) 갯수 맨 뒤에 1개 더 추가
-		resinsStrs = append(resinsStrs, "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,now(),now(),?,?,?,?)")
-		resinsValues = append(resinsValues, result["rcs_id"])
-		resinsValues = append(resinsValues, result["msg_id"])
-		resinsValues = append(resinsValues, result["user_contact"])
-		resinsValues = append(resinsValues, result["schedule_type"])
-		resinsValues = append(resinsValues, result["msg_group_id"])
-		resinsValues = append(resinsValues, result["msg_service_type"])
-		resinsValues = append(resinsValues, result["chatbot_id"])
-		resinsValues = append(resinsValues, result["agency_id"])
-		resinsValues = append(resinsValues, result["messagebase_id"])
-		resinsValues = append(resinsValues, result["service_type"])
-		resinsValues = append(resinsValues, result["expiry_option"])
-		resinsValues = append(resinsValues, result["header"])
-		resinsValues = append(resinsValues, result["footer"])
-		resinsValues = append(resinsValues, result["copy_allowed"])
-		resinsValues = append(resinsValues, result["body"])
-		resinsValues = append(resinsValues, result["buttons"])
-		resinsValues = append(resinsValues, status)
-		resinsValues = append(resinsValues, errMsg) // 파싱한 에러 메시지 삽입
-		resinsValues = append(resinsValues, proc)
-		resinsValues = append(resinsValues, "MZ") // 메가버드 플랫폼 코드 MZ
-		resinsValues = append(resinsValues, msgGrpNo) // 💡 3. 마지막에 메가버드 그룹번호 바인딩
-
-		delrcsids = append(delrcsids, result["rcs_id"])
-	}
-
-	// 💡 결과 테이블 Bulk Insert
+	// 8. RCS_MESSAGE_RESULT 벌크 인서트
 	if len(resinsStrs) > 0 {
 		stmt := fmt.Sprintf(resinsquery, strings.Join(resinsStrs, ","))
-		_, err := db.Exec(stmt, resinsValues...)
-
-		if err != nil {
-			config.Stdlog.Println("Rcs MZ - Result Table Insert 처리 중 오류 발생 " + err.Error())
+		if _, err := db.Exec(stmt, resinsValues...); err != nil {
+			stdlog.Println("Rcs MZ(RMGP) - Result Table Insert 오류 : " + err.Error())
 		}
 	}
 
-	// 💡 기존 대기열 큐 테이블에서 발송 완료된 건 Bulk Delete
+	// 9. RCS_MESSAGE 원본 큐 삭제
 	if len(delrcsids) > 0 {
-		var commastr = "delete from RCS_MESSAGE where rcs_id in ("
-		for i := 1; i < len(delrcsids); i++ {
-			commastr = commastr + "?,"
-		}
-		commastr = commastr + "?)"
-
-		_, err1 := db.Exec(commastr, delrcsids...)
-		if err1 != nil {
-			config.Stdlog.Println("Rcs MZ - Delete 오류 발생", err1)
+		placeholders := strings.Repeat("?,", len(delrcsids)-1) + "?"
+		delQuery := fmt.Sprintf("DELETE FROM RCS_MESSAGE WHERE rcs_id IN (%s)", placeholders)
+		if _, err1 := db.Exec(delQuery, delrcsids...); err1 != nil {
+			stdlog.Println("Rcs MZ(RMGP) - Delete 오류 발생 :", err1)
 		}
 	}
 
 	if procCount > 0 {
-		config.Stdlog.Println("Rcs MZ - 발송 및 결과 처리 : ", procCount, " 건 완료 ")
+		stdlog.Println("Rcs MZ(RMGP) - 발송 요청 및 ACK 처리 : ", procCount, " 건 완료")
 	}
+
+	time.Sleep(time.Millisecond * 500)
 }
 
-func sendRcsMZ(reswg *sync.WaitGroup, c chan<- resultStr, reqData MegabirdRcsRequest, temp resultStr) {
-	defer reswg.Done()
+// RMGP v1.2.0 단일 RCS 패킷 조립 후 전송 및 ACK 수신
+func sendRcsViaRMGP(pkt RmgpRcsPacket) (code string, dataMsg string, err error) {
+	mzSendSession.mu.Lock()
+	defer mzSendSession.mu.Unlock()
 
-	resp, err := config.Client.R().
-		SetHeaders(map[string]string{
-			"Content-Type":  "application/json",
-			"Authorization": config.Conf.MZRCSKEY, 
-		}).
-		SetBody(reqData).
-		Post(MegabirdSendUrl)
-
-	if err != nil {
-		config.Stdlog.Println("Rcs MZ - 메시지 서버 호출 오류 : ", err)
-		temp.Statuscode = 499
-		temp.BodyData = []byte(`{"code": "99999", "message": "Send Server Error"}`)
-	} else {
-		temp.Statuscode = resp.StatusCode()
-		temp.BodyData = resp.Body()
-	}
-	c <- temp
-}
-
-// 💡 3. 버튼 파서 함수 추가 (KT 샘플 데이터 -> 메가버드 양식 변환)
-func parseKTButtonsToMegabird(ktBtnJson string) []map[string]interface{} {
-	// 형님이 주셨던 KT 샘플 JSON 구조체 맵핑
-	var ktButtons []struct {
-		Suggestions []struct {
-			Action struct {
-				UrlAction *struct {
-					OpenUrl struct {
-						Url string `json:"url"`
-					} `json:"openUrl"`
-				} `json:"urlAction,omitempty"`
-				DisplayText string `json:"displayText"`
-			} `json:"action"`
-		} `json:"suggestions"`
+	if err := mzSendSession.ensureConnected(); err != nil {
+		return "", "", err
 	}
 
-	var mzButtons []map[string]interface{}
+	var buf bytes.Buffer
+	buf.WriteString("BEGIN RCS\r\n")
 
-	if err := json.Unmarshal([]byte(ktBtnJson), &ktButtons); err != nil {
-		config.Stdlog.Println("❌ 버튼 JSON 파싱 에러:", err)
-		return mzButtons
-	}
+	mzSendSession.writeField(&buf, "TYPE", pkt.Type)
+	mzSendSession.writeField(&buf, "KEY", config.Conf.MZRCSPREFIX + pkt.Key)
+	mzSendSession.writeField(&buf, "PHONE", pkt.Phone)
+	mzSendSession.writeField(&buf, "CALLBACK", pkt.Callback)
+	mzSendSession.writeField(&buf, "HEADER", pkt.Header) // 항상 "0"
 
-	for _, btnGrp := range ktButtons {
-		for _, sugg := range btnGrp.Suggestions {
-			mzBtn := make(map[string]interface{})
-			mzBtn["buttonName"] = sugg.Action.DisplayText
-
-			if sugg.Action.UrlAction != nil {
-				mzBtn["type"] = "URL"
-				mzBtn["url"] = sugg.Action.UrlAction.OpenUrl.Url
-			} else {
-				// 기본값 또는 다른 버튼 액션 타입 대비
-				mzBtn["type"] = "URL" 
+	// 💡 v1.2.0 MESSAGE: JSON 전체를 줄바꿈 없이 한 줄로 전송
+	if pkt.Message != "" {
+		if MzUseEncryption && len(mzSendSession.aesKey) == 16 {
+			encMsg, encErr := rmgpEncryptBase64(pkt.Message, mzSendSession.aesKey)
+			if encErr != nil {
+				return "", "", encErr
 			}
-
-			mzButtons = append(mzButtons, mzBtn)
+			writeChunkedLines(&buf, "MESSAGE", encMsg)
+		} else {
+			buf.WriteString("MESSAGE:")
+			buf.WriteString(pkt.Message)
+			buf.WriteString("\r\n")
 		}
 	}
 
-	return mzButtons
+	mzSendSession.writeField(&buf, "AGENCYID", pkt.AgencyID)
+	mzSendSession.writeField(&buf, "AGENCYKEY", pkt.AgencyKey)
+	mzSendSession.writeField(&buf, "BRID", pkt.BrID)
+	mzSendSession.writeField(&buf, "BRKEY", pkt.BrKey)
+	mzSendSession.writeField(&buf, "MSGBID", pkt.MsgbID)
+	mzSendSession.writeField(&buf, "EXPIRYOPT", pkt.ExpiryOpt)
+	buf.WriteString("END\r\n")
+
+	// 디버깅용 실제 전송 패킷 확인
+	// config.Stdlog.Println("Rcs MZ(RMGP) SEND PACKET:\n" + buf.String())
+
+	// 패킷 Write
+	_ = mzSendSession.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	if _, writeErr := mzSendSession.conn.Write(buf.Bytes()); writeErr != nil {
+		mzSendSession.closeConn()
+		return "", "", writeErr
+	}
+
+	// ACK 대기
+	for {
+		frame, readErr := mzSendSession.readFrame(10 * time.Second)
+		if readErr != nil {
+			mzSendSession.closeConn()
+			return "", "", readErr
+		}
+
+		if frame.Header == "PING" {
+			pong := fmt.Sprintf("BEGIN PONG\r\nKEY:%s\r\nEND\r\n", frame.Data["KEY"])
+			_, _ = mzSendSession.conn.Write([]byte(pong))
+			continue
+		}
+
+		if frame.Header == "ACK" {
+			return frame.Data["CODE"], frame.Data["DATA"], nil
+		}
+	}
 }
