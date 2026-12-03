@@ -58,6 +58,40 @@ func ResultProcessMZ(ctx context.Context) {
 		}
 	}()
 
+	// 💡 [트랙 1-3] 발송 후 6시간 경과 미수신 건 자동 성공 처리 (1분 주기)
+	go func() {
+		ticker := time.NewTicker(1 * time.Minute)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				resAfter6MZ := `
+					UPDATE RCS_MESSAGE_RESULT
+					SET result_status = 'success',
+					    status = 'success',
+					    proc = 'P'
+					WHERE platform = 'MZ'
+					  AND proc = 'N'
+					  AND sentTime IS NOT NULL
+					  AND sentTime <> ''
+					  AND sentTime < DATE_FORMAT(DATE_SUB(NOW(), INTERVAL 6 HOUR), '%Y-%m-%d %H:%i:%s')
+					LIMIT 1000`
+
+				res, execErr := databasepool.DB.Exec(resAfter6MZ)
+				if execErr != nil {
+					config.Stdlog.Println("Rcs MZ - 메시지 결과 6시간 성공 처리 에러 :", execErr)
+					continue
+				}
+				if affected, _ := res.RowsAffected(); affected > 0 {
+					config.Stdlog.Printf("Rcs MZ - 6시간 경과 자동 성공 처리: %d 건", affected)
+				}
+			}
+		}
+	}()
+
 	// 💡 [트랙 2] proc = 'P' 로 업데이트된 건들을 모아 정산(환불) 및 대체발송 처리
 	var wg sync.WaitGroup
 	for {
