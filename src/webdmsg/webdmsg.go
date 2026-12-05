@@ -44,8 +44,8 @@ func Process(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			config.Stdlog.Println("SMTNT MSG (WEB D) - process가 15초 후에 종료")
-			time.Sleep(15 * time.Second)
+			config.Stdlog.Println("SMTNT MSG (WEB D) - process가 5초 후에 종료")
+			time.Sleep(5 * time.Second)
 			config.Stdlog.Println("SMTNT MSG (WEB D) - process 종료 완료")
 			return
 		default:

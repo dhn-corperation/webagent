@@ -65,8 +65,8 @@ func Process(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			config.Stdlog.Println("tblresultproc - process가 15초 후에 종료")
-			time.Sleep(15 * time.Second)
+			config.Stdlog.Println("tblresultproc - process가 5초 후에 종료")
+			time.Sleep(5 * time.Second)
 			config.Stdlog.Println("tblresultproc - process 종료 완료")
 			return
 		default:

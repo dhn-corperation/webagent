@@ -22,8 +22,8 @@ func Process(ctx context.Context) {
 	for {
 		select {
 			case <- ctx.Done():
-				config.Stdlog.Println("오샷 MMS (WEB C) - process가 15초 후에 종료")
-			    time.Sleep(15 * time.Second)
+				config.Stdlog.Println("오샷 MMS (WEB C) - process가 5초 후에 종료")
+			    time.Sleep(5 * time.Second)
 			    config.Stdlog.Println("오샷 MMS (WEB C) - process 종료 완료")
 				return
 			default:

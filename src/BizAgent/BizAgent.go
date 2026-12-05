@@ -32,17 +32,17 @@ import (
 )
 
 const (
-	// name        = "BizAgent_m"
-	// description = "마트톡 메세지 후속 처리 프로그램"
-	// port  		= ":3010"
+	name        = "BizAgent_m"
+	description = "마트톡 메세지 후속 처리 프로그램"
+	port  		= ":3010"
 
 	// name        = "BizAgent_g"
 	// description = "올지니 메세지 후속 처리 프로그램"
 	// port  		= ":3020"
 
-	name        = "BizAgent_o"
-	description = "오투오 메세지 후속 처리 프로그램"
-	port  		= ":3030"
+	// name        = "BizAgent_o"
+	// description = "오투오 메세지 후속 처리 프로그램"
+	// port  		= ":3030"
 
 	// name        = "BizAgent_s"
 	// description = "싸다고 메세지 후속 처리 프로그램"
@@ -66,7 +66,7 @@ type Service struct {
 
 func (service *Service) Manage() (string, error) {
 
-	usage := "Usage: " + name + " install | remove | start | stop | status"
+	usage := "Usage: " + name + " install | remove | start | stop | restart | status"
 
 	if len(os.Args) > 1 {
 		command := os.Args[1]
@@ -79,6 +79,11 @@ func (service *Service) Manage() (string, error) {
 			return service.Start()
 		case "stop":
 			return service.Stop()
+		case "restart": 
+			if status, err := service.Stop(); err != nil {
+				return status, err
+			}
+			return service.Start()
 		case "status":
 			return service.Status()
 		default:
@@ -86,22 +91,39 @@ func (service *Service) Manage() (string, error) {
 		}
 	}
 
-	resultProc()
-	interrupt := make(chan os.Signal, 1)
-	signal.Notify(interrupt, os.Interrupt, os.Kill, syscall.SIGTERM)
+	// 👈 반드시 go 키워드로 백그라운드 실행해야 아래 signal.Notify까지 도달함
+	go resultProc()
 
-	for {
-		select {
-		case killSignal := <-interrupt:
-			config.Stdlog.Println("Got signal:", killSignal)
-			config.Stdlog.Println("Stoping DB Conntion : ", databasepool.DB.Stats())
-			defer databasepool.DB.Close()
-			if killSignal == os.Interrupt {
-				return "Daemon was interrupted by system signal", nil
-			}
-			return "Daemon was killed", nil
-		}
+	interrupt := make(chan os.Signal, 1)
+	signal.Notify(interrupt, os.Interrupt, syscall.SIGTERM)
+
+	killSignal := <-interrupt
+	config.Stdlog.Println("Got signal:", killSignal, "- 종료 처리 시작")
+
+	// 1. 실행 중인 발송/결과 처리 및 임시 재발송 ctx 종료 신호 전파
+	if cc != nil {
+		cc()
+		cc = nil
 	}
+	if rcc != nil {
+		rcc()
+		rcc = nil
+	}
+
+	// 2. 잔여 작업 마무리 5초 대기
+	config.Stdlog.Println("잔여 프로세스 마무리 대기 중 (6초)...")
+	time.Sleep(6 * time.Second)
+
+	// 3. DB 커넥션 종료
+	if databasepool.DB != nil {
+		config.Stdlog.Println("Stopping DB Connection:", databasepool.DB.Stats())
+		databasepool.DB.Close()
+	}
+
+	if killSignal == os.Interrupt {
+		return "Daemon was interrupted by system signal", nil
+	}
+	return "Daemon was killed", nil
 }
 
 func main() {
@@ -322,6 +344,10 @@ func resultProc() {
 	r.GET("/allstop", func(c *gin.Context) {
 		uid := c.Query("uid")
 		if uid == "dhn" {
+			if cc == nil {
+				c.String(400, "이미 종료되었거나 실행 중이 아닙니다")
+				return
+			}
 			config.Stdlog.Println("전체 종료 시작")
 			cc()
 			cc = nil

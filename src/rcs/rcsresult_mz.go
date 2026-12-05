@@ -29,7 +29,7 @@ func ResultProcessMZ(ctx context.Context) {
 	config.Stdlog.Println("Rcs MZ(RMGP) - 결과 처리 프로세스 시작")
 
 	// 💡 [트랙 1-1] REPORT DB 업데이트 전용 워커 풀 (소켓 수신 블로킹 방지)
-	for i := 0; i < 5; i++ {
+	for i := 0; i < 20; i++ {
 		go func() {
 			for {
 				select {
@@ -137,7 +137,7 @@ func handleMzReportFrame(frame *RmgpFrame) {
 	}
 }
 
-// 워커에서 실행되는 DB 업데이트 (중복 리포트 방어 포함)
+// 워커에서 실행되는 DB 업데이트 (중복 리포트 방어 + 선도착 재시도 포함)
 func updateMzReportDB(job mzReportJob) {
 	db := databasepool.DB
 	stdlog := config.Stdlog
@@ -155,15 +155,24 @@ func updateMzReportDB(job mzReportJob) {
 	updSql := `UPDATE RCS_MESSAGE_RESULT
 	           SET result_status = ?, result_error = ?, proc = 'P'
 	           WHERE rcs_id = ? AND platform = 'MZ' AND IFNULL(proc, '') NOT IN ('P', 'Y')`
-	res, dbErr := db.Exec(updSql, finalStatus, finalError, removeFirstChar(job.rcsKey))
-	if dbErr != nil {
-		stdlog.Println("Rcs MZ(RMGP) - Update 에러 :", dbErr)
-		return
+
+	targetID := removeFirstChar(job.rcsKey)
+
+	for attempt := 1; attempt <= 3; attempt++ {
+		res, dbErr := db.Exec(updSql, finalStatus, finalError, targetID)
+		if dbErr != nil {
+			stdlog.Println("Rcs MZ(RMGP) - Update 에러 :", dbErr)
+			return
+		}
+		if affected, _ := res.RowsAffected(); affected > 0 {
+			return
+		}
+		if attempt < 3 {
+			time.Sleep(2 * time.Second)
+		}
 	}
 
-	if affected, _ := res.RowsAffected(); affected == 0 {
-		stdlog.Printf("Rcs MZ(RMGP) - 중복/기처리 리포트 무시 [KEY=%s]", job.rcsKey)
-	}
+	stdlog.Printf("Rcs MZ(RMGP) - 중복/기처리 리포트 무시 [KEY=%s]", job.rcsKey)
 }
 
 // RMGP REPORT 세션 리스너 (기존 HTTP GET 폴링 역할을 대체)

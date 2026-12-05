@@ -38,8 +38,8 @@ func ProcessMZ(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			config.Stdlog.Println("Rcs MZ(RMGP) - process가 15초 후에 종료")
-			time.Sleep(15 * time.Second)
+			config.Stdlog.Println("Rcs MZ(RMGP) - process가 5초 후에 종료")
+			time.Sleep(5 * time.Second)
 			mzSendSession.mu.Lock()
 			mzSendSession.closeConn()
 			mzSendSession.mu.Unlock()
@@ -70,6 +70,13 @@ func sendMzPing() {
 	if _, err := mzSendSession.readFrame(5 * time.Second); err != nil {
 		mzSendSession.closeConn()
 	}
+}
+
+type mzSendItem struct {
+	rcsID      string
+	msgID      string
+	msgGroupID string
+	pkt        RmgpRcsPacket
 }
 
 func rcsProcessMZ(wg *sync.WaitGroup) {
@@ -106,7 +113,6 @@ func rcsProcessMZ(wg *sync.WaitGroup) {
 	if err != nil {
 		panic(err)
 	}
-	defer reqrows.Close()
 
 	resinsStrs := []string{}
 	resinsValues := []interface{}{}
@@ -117,7 +123,7 @@ func rcsProcessMZ(wg *sync.WaitGroup) {
 	) VALUES %s`
 
 	delrcsids := []interface{}{}
-	var procCount int = 0
+	sendList := []mzSendItem{}
 
 	for reqrows.Next() {
 		var rcsID, expiryOpt, header string
@@ -134,8 +140,7 @@ func rcsProcessMZ(wg *sync.WaitGroup) {
 			continue
 		}
 
-		// 1. TYPE 매핑 (RCS: SMS, RCL: LMS, RCM: MMS, RCD: 서술형 템플릿)
-		// 1. TYPE 및 기본 MSGBID 매핑
+		// 1. TYPE 매핑
 		rmgpType := "RCS"
 		svcType := strings.ToUpper(serviceType.String)
 		if strings.Contains(svcType, "LMS") {
@@ -144,10 +149,10 @@ func rcsProcessMZ(wg *sync.WaitGroup) {
 			rmgpType = "RCM"
 		}
 
-		// 2. PHONE 숫자만 추출 (하이픈/공백 제거)
+		// 2. PHONE 숫자만 추출
 		cleanPhone := strings.NewReplacer("-", "", " ", "").Replace(userContact.String)
 
-		// 3. EXPIRYOPT 매핑 (1: 24h, 2: 40sec, 3: 3min, 4: 1h)
+		// 3. EXPIRYOPT 매핑
 		expOpt := strings.TrimSpace(expiryOpt)
 		if expOpt == "" {
 			expOpt = "1"
@@ -161,13 +166,11 @@ func rcsProcessMZ(wg *sync.WaitGroup) {
 			if v, ok := parsedBody["description"].(string); ok {
 				msgBody.Description = v
 			}
-			// 💡 통합 SMS(RCS / RPSSAXX001)는 title 미지원이므로 RCL, RCM일 때만 title 세팅
 			if rmgpType != "RCS" {
 				if v, ok := parsedBody["title"].(string); ok {
 					msgBody.Title = v
 				}
 			}
-			// 💡 통합 MMS(RCM)인 경우 media에 maapfile://{fileKey} 세팅
 			if rmgpType == "RCM" {
 				mediaVal := ""
 				if v, ok := parsedBody["media"].(string); ok {
@@ -186,7 +189,7 @@ func rcsProcessMZ(wg *sync.WaitGroup) {
 			Body: msgBody,
 		}
 
-		// 5. BUTTON 처리: Base64 없이 MESSAGE JSON 내부 buttons 배열로 압축(줄바꿈 제거)하여 삽입
+		// 5. BUTTON 처리
 		rawBtn := strings.TrimSpace(buttons.String)
 		if buttons.Valid && len(rawBtn) > 2 && rawBtn != "[]" && rawBtn != "{}" {
 			var compactBtn bytes.Buffer
@@ -199,14 +202,14 @@ func rcsProcessMZ(wg *sync.WaitGroup) {
 		enc := json.NewEncoder(&jsonBuf)
 		enc.SetEscapeHTML(false)
 		_ = enc.Encode(payload)
-		msgJsonStr := strings.TrimRight(jsonBuf.String(), "\r\n") // Encode가 붙이는 끝 개행 제거
+		msgJsonStr := strings.TrimRight(jsonBuf.String(), "\r\n")
 
 		pkt := RmgpRcsPacket{
 			Type:      rmgpType,
 			Key:       rcsID,
 			Phone:     cleanPhone,
 			Callback:  chatbotID.String,
-			Header:    "0", // 💡 v1.2.0 규격: 광고 메시지도 무조건 0 고정
+			Header:    "0",
 			Message:   msgJsonStr,
 			AgencyID:  agencyID.String,
 			AgencyKey: agencyKey.String,
@@ -216,62 +219,72 @@ func rcsProcessMZ(wg *sync.WaitGroup) {
 			ExpiryOpt: expOpt,
 		}
 
-		// 7. RMGP TCP 전송 및 ACK 응답 수신
-		code, dataMsg, sendErr := sendRcsViaRMGP(pkt)
-
-		status := "200"
-		proc := "N" // ACK 성공 시 'N'으로 넣어두고, 이후 REPORT 세션에서 최종 결과(1000 등) 수신 시 'P'로 업데이트
-		errMsg := ""
-
-		if sendErr != nil {
-			status = "fail"
-			proc = "P"
-			errMsg = sendErr.Error()
-			stdlog.Printf("Rcs MZ(RMGP) - 전송/수신 에러 [rcs_id=%s, group=%s]: %v", rcsID, msgGroupID.String, sendErr)
-		} else if code != "100" {
-			// ACK 거절 (300~500번대 에러) -> 즉시 실패 확정
-			status = "fail"
-			proc = "P"
-			errMsg = fmt.Sprintf("[%s] %s", code, dataMsg)
-			stdlog.Printf("Rcs MZ(RMGP) - ACK 거절 [rcs_id=%s, group=%s, code=%s, data=%s, msgid=%s]", rcsID, msgGroupID.String, code, dataMsg, msgID.String)
-		} else {
-			stdlog.Printf("Rcs MZ(RMGP) - ACK 성공 [rcs_id=%s, group=%s, msgid=%s]", rcsID, msgGroupID.String, msgID.String)
-		}
-
+		// 발송 전 먼저 결과 테이블에 '200', proc='N'으로 넣을 데이터 적재
 		resinsStrs = append(resinsStrs, "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,now(),now(),?,?,?,?)")
 		resinsValues = append(resinsValues,
 			rcsID, msgID.String, userContact.String, fmt.Sprintf("%d", scheduleType),
 			msgGroupID.String, msgServiceType.String, chatbotID.String, agencyID.String,
 			messageBaseID.String, serviceType.String, expiryOpt, header,
 			footer.String, fmt.Sprintf("%d", copyAllowed), body.String, buttons.String,
-			status, errMsg, proc, "MZ", brandId.String,
+			"200", "", "N", "MZ", brandId.String,
 		)
 
 		delrcsids = append(delrcsids, rcsID)
-		procCount++
+		sendList = append(sendList, mzSendItem{
+			rcsID:      rcsID,
+			msgID:      msgID.String,
+			msgGroupID: msgGroupID.String,
+			pkt:        pkt,
+		})
+	}
+	reqrows.Close() // 💡 발송 전 DB 커서 즉시 반환
+
+	if len(sendList) == 0 {
+		time.Sleep(time.Millisecond * 500)
+		return
 	}
 
-	// 8. RCS_MESSAGE_RESULT 벌크 인서트
-	if len(resinsStrs) > 0 {
-		stmt := fmt.Sprintf(resinsquery, strings.Join(resinsStrs, ","))
-		if _, err := db.Exec(stmt, resinsValues...); err != nil {
-			stdlog.Println("Rcs MZ(RMGP) - Result Table Insert 오류 : " + err.Error())
+	// 💡 [핵심] 6. TCP 발송 전에 RCS_MESSAGE_RESULT 선(先) 벌크 인서트 (REPORT 선도착 유실 원천 차단)
+	stmt := fmt.Sprintf(resinsquery, strings.Join(resinsStrs, ","))
+	if _, err := db.Exec(stmt, resinsValues...); err != nil {
+		stdlog.Println("Rcs MZ(RMGP) - Result Table 선 Insert 오류 (발송 중단) : " + err.Error())
+		time.Sleep(time.Second * 1)
+		return
+	}
+
+	// 7. RCS_MESSAGE 원본 큐 삭제
+	placeholders := strings.Repeat("?,", len(delrcsids)-1) + "?"
+	delQuery := fmt.Sprintf("DELETE FROM RCS_MESSAGE WHERE rcs_id IN (%s)", placeholders)
+	if _, err1 := db.Exec(delQuery, delrcsids...); err1 != nil {
+		stdlog.Println("Rcs MZ(RMGP) - Delete 오류 발생 :", err1)
+	}
+
+	// 8. RMGP TCP 전송 및 ACK 응답 수신 (실패 건만 UPDATE)
+	failUpdSql := `UPDATE RCS_MESSAGE_RESULT
+	               SET status = 'fail', error = ?, proc = 'P'
+	               WHERE rcs_id = ? AND platform = 'MZ' AND IFNULL(proc, '') NOT IN ('P', 'Y')`
+
+	for _, item := range sendList {
+		code, dataMsg, sendErr := sendRcsViaRMGP(item.pkt)
+
+		if sendErr != nil {
+			errMsg := sendErr.Error()
+			stdlog.Printf("Rcs MZ(RMGP) - 전송/수신 에러 [rcs_id=%s, group=%s]: %v", item.rcsID, item.msgGroupID, sendErr)
+			if _, uErr := db.Exec(failUpdSql, errMsg, item.rcsID); uErr != nil {
+				stdlog.Println("Rcs MZ(RMGP) - 발송실패 Update 에러 :", uErr)
+			}
+		} else if code != "100" {
+			errMsg := fmt.Sprintf("[%s] %s", code, dataMsg)
+			stdlog.Printf("Rcs MZ(RMGP) - ACK 거절 [rcs_id=%s, group=%s, code=%s, data=%s, msgid=%s]", item.rcsID, item.msgGroupID, code, dataMsg, item.msgID)
+			if _, uErr := db.Exec(failUpdSql, errMsg, item.rcsID); uErr != nil {
+				stdlog.Println("Rcs MZ(RMGP) - ACK거절 Update 에러 :", uErr)
+			}
+		} else {
+			stdlog.Printf("Rcs MZ(RMGP) - ACK 성공 [rcs_id=%s, group=%s, msgid=%s]", item.rcsID, item.msgGroupID, item.msgID)
 		}
 	}
 
-	// 9. RCS_MESSAGE 원본 큐 삭제
-	if len(delrcsids) > 0 {
-		placeholders := strings.Repeat("?,", len(delrcsids)-1) + "?"
-		delQuery := fmt.Sprintf("DELETE FROM RCS_MESSAGE WHERE rcs_id IN (%s)", placeholders)
-		if _, err1 := db.Exec(delQuery, delrcsids...); err1 != nil {
-			stdlog.Println("Rcs MZ(RMGP) - Delete 오류 발생 :", err1)
-		}
-	}
-
-	if procCount > 0 {
-		stdlog.Println("Rcs MZ(RMGP) - 발송 요청 및 ACK 처리 : ", procCount, " 건 완료")
-	}
-
+	stdlog.Println("Rcs MZ(RMGP) - 발송 요청 및 ACK 처리 : ", len(sendList), " 건 완료")
 	time.Sleep(time.Millisecond * 500)
 }
 
